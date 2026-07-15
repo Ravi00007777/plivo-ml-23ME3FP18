@@ -3,10 +3,10 @@ import csv
 import os
 import pickle
 import numpy as np
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import GroupKFold
 from sklearn.metrics import roc_auc_score
 from features import load_wav, speech_before, frame_energy_db, f0_contour
 
@@ -29,10 +29,11 @@ def get_slope(y):
     return float(slope)
 
 def extract_features(x, sr, pause_start, pause_index):
-    seg = speech_before(x, sr, pause_start, window_s=1.5)
+    # Expanded window to 2.0s
+    seg = speech_before(x, sr, pause_start, window_s=2.0)
     
     if len(seg) < sr // 10:
-        return np.zeros(11, dtype=np.float32)
+        return np.zeros(12, dtype=np.float32)
     
     e = frame_energy_db(seg, sr)
     f0 = f0_contour(seg, sr)
@@ -50,6 +51,7 @@ def extract_features(x, sr, pause_start, pause_index):
     f0_var = voiced.var() if len(voiced) > 0 else 0.0
     
     duration_so_far = pause_start
+    speaking_rate = len(voiced) / max(1, len(f0))
     
     return np.array([
         e_final, e_slope, 
@@ -58,7 +60,8 @@ def extract_features(x, sr, pause_start, pause_index):
         e_mean, f0_mean,
         e_var, f0_var,
         float(pause_index),
-        duration_so_far
+        duration_so_far,
+        speaking_rate
     ], dtype=np.float32)
 
 def main():
@@ -82,23 +85,26 @@ def main():
         groups.append(r["turn_id"])
         keys.append((r["turn_id"], r["pause_index"]))
     X, y = np.array(X), np.array(y)
+    groups = np.array(groups)
 
-    tr, te = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=0)
-                  .split(X, y, groups))
-    
-    clf = make_pipeline(StandardScaler(), RandomForestClassifier(n_estimators=100, max_depth=3, class_weight="balanced", random_state=42))
-    clf.fit(X[tr], y[tr])
-    
-    p_te = clf.predict_proba(X[te])[:, 1]
-    if len(np.unique(y[te])) > 1:
-        auc_te = roc_auc_score(y[te], p_te)
-    else:
-        auc_te = float("nan")
-        
-    print(f"held-out turn accuracy: {clf.score(X[te], y[te]):.3f} "
-          f"(chance ~ {max(np.mean(y), 1-np.mean(y)):.3f})")
-    print(f"held-out AUC: {auc_te:.3f}")
+    # 5-fold CV to evaluate generalization securely
+    gkf = GroupKFold(n_splits=5)
+    aucs = []
+    for tr, te in gkf.split(X, y, groups):
+        clf = make_pipeline(StandardScaler(), HistGradientBoostingClassifier(
+            max_depth=3, l2_regularization=5.0, min_samples_leaf=10, learning_rate=0.05, class_weight="balanced", random_state=42
+        ))
+        clf.fit(X[tr], y[tr])
+        p_te = clf.predict_proba(X[te])[:, 1]
+        if len(np.unique(y[te])) > 1:
+            aucs.append(roc_auc_score(y[te], p_te))
+            
+    print(f"5-fold CV Mean AUC: {np.mean(aucs):.3f} (+/- {np.std(aucs):.3f})")
 
+    # Final fit on all data
+    clf = make_pipeline(StandardScaler(), HistGradientBoostingClassifier(
+        max_depth=3, l2_regularization=5.0, min_samples_leaf=10, learning_rate=0.05, class_weight="balanced", random_state=42
+    ))
     clf.fit(X, y)
     with open(args.model_out, "wb") as f:
         pickle.dump(clf, f)
